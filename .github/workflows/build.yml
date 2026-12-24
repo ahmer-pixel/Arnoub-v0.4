@@ -1,0 +1,543 @@
+name: Build APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Create project
+        run: |
+          mkdir -p src/main/java/com/arnoub/notes
+          mkdir -p src/main/res/drawable-nodpi
+          cp icon.png src/main/res/drawable-nodpi/ic_launcher.png
+          cp mascot.png src/main/res/drawable-nodpi/arnoub_mascot.png
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'arnoub'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.arnoub.notes'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.arnoub.notes'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 4
+                  versionName '0.4'
+              }
+          }
+          EOF
+
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+              </queries>
+              <application
+                  android:label="أرنوب"
+                  android:icon="@drawable/ic_launcher"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".RabbitService" android:foregroundServiceType="microphone"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > src/main/java/com/arnoub/notes/Notes.java <<'EOF'
+          package com.arnoub.notes;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.util.ArrayList;
+
+          class Notes {
+              static class Item {
+                  String text;
+                  String category;
+                  boolean done;
+                  Item(String text, String category, boolean done) {
+                      this.text = text; this.category = category; this.done = done;
+                  }
+                  String display() {
+                      return (done ? "✓  " : "○  ") + text + "   ·   " + category;
+                  }
+              }
+              private static SharedPreferences prefs(Context c) {
+                  return c.getSharedPreferences("notes", Context.MODE_PRIVATE);
+              }
+              static ArrayList<Item> load(Context c) {
+                  ArrayList<Item> list = new ArrayList<>();
+                  try {
+                      JSONArray a = new JSONArray(prefs(c).getString("items_v3", "[]"));
+                      for (int i = 0; i < a.length(); i++) {
+                          Object obj = a.get(i);
+                          if (obj instanceof JSONObject) {
+                              JSONObject o = (JSONObject) obj;
+                              list.add(new Item(o.optString("text", ""),
+                                  o.optString("category", "ملاحظة"),
+                                  o.optBoolean("done", false)));
+                          }
+                      }
+                  } catch (Exception ignored) { }
+                  return list;
+              }
+              static void save(Context c, ArrayList<Item> list) {
+                  JSONArray a = new JSONArray();
+                  try {
+                      for (Item it : list) {
+                          JSONObject o = new JSONObject();
+                          o.put("text", it.text); o.put("category", it.category);
+                          o.put("done", it.done); a.put(o);
+                      }
+                  } catch (Exception ignored) { }
+                  prefs(c).edit().putString("items_v3", a.toString()).apply();
+              }
+              static int parseAndAdd(Context c, String rawText) {
+                  String clean = rawText.trim()
+                      .replaceAll("^(يا\\s*[أإآا]رنوب|[أإآا]رنوب)\\s*", "").trim();
+                  if (clean.isEmpty()) return 0;
+                  String norm = clean.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا");
+                  String category = "ملاحظة";
+                  if (norm.contains("تسوق") || norm.contains("اشتري") || norm.contains("جيب") || norm.contains("بقال") || norm.contains("سوق")) {
+                      category = "تسوق";
+                  } else if (norm.contains("فكرني") || norm.contains("تذكير") || norm.contains("موعد") || norm.contains("الساعه") || norm.contains("الساعة") || norm.contains("بكره") || norm.contains("بكرا")) {
+                      category = "تذكير";
+                  } else if (norm.contains("مهمه") || norm.contains("مهام") || norm.contains("لازم") || norm.contains("اعمل") || norm.contains("خلص") || norm.contains("ذاكر")) {
+                      category = "مهام";
+                  }
+                  ArrayList<String> parts = new ArrayList<>();
+                  if (category.equals("تسوق") || category.equals("مهام")) {
+                      String body = clean.replaceAll("^(مهمة|مهمه|قائمة\\s+تسوق|قائمه\\s+تسوق|تسوق|مهام|اشتري|جيب|لازم)\\s*:?\\s*", "").trim();
+                      String[] split = body.split("\\s*(?:,|،|\\s+و\\s+|\\s+ثم\\s+)\\s*");
+                      for (String s : split) { String t = s.trim(); if (!t.isEmpty()) parts.add(t); }
+                  }
+                  if (parts.isEmpty()) parts.add(clean);
+                  ArrayList<Item> list = load(c);
+                  for (int i = parts.size() - 1; i >= 0; i--) list.add(0, new Item(parts.get(i), category, false));
+                  save(c, list);
+                  return parts.size();
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/arnoub/notes/RabbitView.java <<'EOF'
+          package com.arnoub.notes;
+
+          import android.content.Context;
+          import android.graphics.*;
+          import android.view.View;
+
+          public class RabbitView extends View {
+              public static final int STATE_IDLE = 0;
+              public static final int STATE_LISTENING = 1;
+              public static final int STATE_SPEAKING = 2;
+              private int state = STATE_IDLE;
+              private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Bitmap mascot;
+              public RabbitView(Context context) {
+                  super(context);
+                  mascot = BitmapFactory.decodeResource(getResources(), R.drawable.arnoub_mascot);
+              }
+              public void setState(int newState) { state = newState; invalidate(); }
+              @Override protected void onMeasure(int w, int h) {
+                  int size = (int)(104 * getResources().getDisplayMetrics().density);
+                  setMeasuredDimension(size, size);
+              }
+              @Override protected void onDraw(Canvas c) {
+                  super.onDraw(c);
+                  float w = getWidth(), h = getHeight();
+                  paint.setStyle(Paint.Style.FILL);
+                  paint.setColor(state == STATE_LISTENING ? 0x9954D8FF :
+                      state == STATE_SPEAKING ? 0x997D55FF : 0x665D3DBB);
+                  c.drawCircle(w/2, h/2, w*0.48f, paint);
+                  if (mascot != null) {
+                      Rect src = new Rect(0, 0, mascot.getWidth(), mascot.getHeight());
+                      RectF dst = new RectF(w*0.05f, h*0.02f, w*0.95f, h*0.98f);
+                      paint.setAlpha(255);
+                      c.drawBitmap(mascot, src, dst, paint);
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/arnoub/notes/MainActivity.java <<'EOF'
+          package com.arnoub.notes;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.*;
+          import java.util.ArrayList;
+
+          public class MainActivity extends Activity {
+              private ListView listView;
+              private String filter = "الكل";
+              private ArrayList<Notes.Item> currentShown = new ArrayList<>();
+              private TextView empty;
+              private int dp(float v) { return (int)(v * getResources().getDisplayMetrics().density + 0.5f); }
+
+              private GradientDrawable shape(int color, int stroke, int radius) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(color); d.setCornerRadius(dp(radius));
+                  if (stroke != 0) d.setStroke(dp(1), stroke);
+                  return d;
+              }
+              private TextView text(String s, int size, int color, boolean bold) {
+                  TextView t = new TextView(this);
+                  t.setText(s); t.setTextSize(size); t.setTextColor(color);
+                  t.setGravity(Gravity.CENTER);
+                  if (bold) t.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                  return t;
+              }
+              private Button button(String label, int color) {
+                  Button b = new Button(this);
+                  b.setText(label); b.setTextColor(Color.WHITE);
+                  b.setTextSize(15); b.setAllCaps(false);
+                  b.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                  b.setBackground(shape(color, 0x887F65D9, 20));
+                  b.setPadding(dp(8), dp(8), dp(8), dp(8));
+                  return b;
+              }
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().setStatusBarColor(Color.rgb(17, 10, 48));
+                  getWindow().setNavigationBarColor(Color.rgb(17, 10, 48));
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setFillViewport(true);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(dp(18), dp(18), dp(18), dp(24));
+                  GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                      new int[]{0xFF100A30, 0xFF24134D, 0xFF100A30});
+                  root.setBackground(bg);
+                  scroll.addView(root);
+
+                  LinearLayout header = new LinearLayout(this);
+                  header.setGravity(Gravity.CENTER_VERTICAL);
+                  header.setPadding(dp(8), dp(8), dp(8), dp(12));
+                  ImageView logo = new ImageView(this);
+                  logo.setImageResource(R.drawable.ic_launcher);
+                  logo.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  header.addView(logo, new LinearLayout.LayoutParams(dp(68), dp(68)));
+                  LinearLayout titleBox = new LinearLayout(this);
+                  titleBox.setOrientation(LinearLayout.VERTICAL);
+                  titleBox.setPadding(dp(14), 0, 0, 0);
+                  TextView title = text("أرنوب", 30, Color.WHITE, true);
+                  title.setGravity(Gravity.RIGHT);
+                  TextView sub = text("مساعدك الذكي ✦", 14, 0xFFD8C9FF, false);
+                  sub.setGravity(Gravity.RIGHT);
+                  titleBox.addView(title); titleBox.addView(sub);
+                  header.addView(titleBox, new LinearLayout.LayoutParams(0, -2, 1));
+                  root.addView(header);
+
+                  LinearLayout actions = new LinearLayout(this);
+                  actions.setOrientation(LinearLayout.VERTICAL);
+                  actions.setPadding(dp(12), dp(12), dp(12), dp(12));
+                  actions.setBackground(shape(0xFF332064, 0xFF8C6BEA, 24));
+                  Button show = button("🎙   إظهار أرنوب", 0xFF7650D8);
+                  show.setOnClickListener(v -> startRabbit());
+                  Button hide = button("◉   إخفاء أرنوب", 0xFF4B347E);
+                  hide.setOnClickListener(v -> stopService(new Intent(this, RabbitService.class)));
+                  Button refresh = button("✓   تحديث المهام والملاحظات", 0xFF5C3BAA);
+                  refresh.setOnClickListener(v -> showNotes());
+                  actions.addView(show, new LinearLayout.LayoutParams(-1, dp(54)));
+                  LinearLayout.LayoutParams p2 = new LinearLayout.LayoutParams(-1, dp(54)); p2.topMargin = dp(9);
+                  actions.addView(hide, p2);
+                  LinearLayout.LayoutParams p3 = new LinearLayout.LayoutParams(-1, dp(54)); p3.topMargin = dp(9);
+                  actions.addView(refresh, p3);
+                  root.addView(actions);
+
+                  TextView section = text("قوائمك اليومية", 18, Color.WHITE, true);
+                  section.setGravity(Gravity.RIGHT);
+                  section.setPadding(0, dp(20), 0, dp(10));
+                  root.addView(section);
+
+                  HorizontalScrollView hsv = new HorizontalScrollView(this);
+                  hsv.setHorizontalScrollBarEnabled(false);
+                  LinearLayout tabs = new LinearLayout(this);
+                  String[] cats = {"الكل", "مهام", "تسوق", "تذكير", "ملاحظة"};
+                  for (String cat : cats) {
+                      Button btn = button(cat, cat.equals(filter) ? 0xFF9B65F5 : 0xFF33245D);
+                      LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(dp(94), dp(46));
+                      tp.setMargins(dp(3), 0, dp(3), 0);
+                      btn.setOnClickListener(v -> { filter = cat; showNotes(); updateTabs(tabs, cats); });
+                      tabs.addView(btn, tp);
+                  }
+                  hsv.addView(tabs);
+                  root.addView(hsv);
+
+                  LinearLayout hero = new LinearLayout(this);
+                  hero.setOrientation(LinearLayout.VERTICAL);
+                  hero.setGravity(Gravity.CENTER);
+                  hero.setPadding(dp(8), dp(12), dp(8), dp(10));
+                  ImageView mascot = new ImageView(this);
+                  mascot.setImageResource(R.drawable.arnoub_mascot);
+                  mascot.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                  hero.addView(mascot, new LinearLayout.LayoutParams(dp(230), dp(250)));
+                  TextView greeting = text("أرنوب هنا دايمًا لمساعدتك 💜", 17, 0xFFF2EFFF, true);
+                  hero.addView(greeting);
+                  TextView hint = text("اضغط على الشخصية وتكلم معايا", 13, 0xFFD0C2F7, false);
+                  hero.addView(hint);
+                  root.addView(hero);
+
+                  TextView notesTitle = text("ملاحظاتك ومهامك", 19, Color.WHITE, true);
+                  notesTitle.setGravity(Gravity.RIGHT);
+                  notesTitle.setPadding(0, dp(10), 0, dp(8));
+                  root.addView(notesTitle);
+                  listView = new ListView(this);
+                  listView.setDivider(null);
+                  listView.setDividerHeight(dp(7));
+                  listView.setBackground(shape(0xFF211644, 0x665F4A9B, 18));
+                  listView.setPadding(dp(6), dp(6), dp(6), dp(6));
+                  listView.setOnItemClickListener((parent, view, pos, id) -> {
+                      if (pos < currentShown.size()) {
+                          Notes.Item clicked = currentShown.get(pos);
+                          ArrayList<Notes.Item> all = Notes.load(this);
+                          for (Notes.Item it : all) {
+                              if (it.text.equals(clicked.text) && it.category.equals(clicked.category)) { it.done = !it.done; break; }
+                          }
+                          Notes.save(this, all); showNotes();
+                      }
+                  });
+                  listView.setOnItemLongClickListener((parent, view, pos, id) -> {
+                      if (pos < currentShown.size()) {
+                          Notes.Item clicked = currentShown.get(pos);
+                          ArrayList<Notes.Item> all = Notes.load(this);
+                          for (int i = 0; i < all.size(); i++) {
+                              Notes.Item it = all.get(i);
+                              if (it.text.equals(clicked.text) && it.category.equals(clicked.category)) { all.remove(i); break; }
+                          }
+                          Notes.save(this, all); showNotes();
+                      }
+                      return true;
+                  });
+                  root.addView(listView, new LinearLayout.LayoutParams(-1, dp(260)));
+                  empty = text("لسه مفيش حاجات هنا. كلم أرنوب عشان يضيفها ✨", 13, 0xFFD4C8F5, false);
+                  root.addView(empty);
+                  setContentView(scroll);
+                  showNotes();
+              }
+
+              private void updateTabs(LinearLayout tabs, String[] cats) {
+                  for (int i = 0; i < tabs.getChildCount(); i++) {
+                      Button b = (Button) tabs.getChildAt(i);
+                      b.setBackground(shape(cats[i].equals(filter) ? 0xFF9B65F5 : 0xFF33245D, 0x887F65D9, 20));
+                  }
+              }
+              @Override protected void onResume() { super.onResume(); if (listView != null) showNotes(); }
+              private void showNotes() {
+                  if (listView == null) return;
+                  ArrayList<Notes.Item> all = Notes.load(this);
+                  currentShown.clear();
+                  ArrayList<String> labels = new ArrayList<>();
+                  for (Notes.Item it : all) {
+                      if (filter.equals("الكل") || it.category.equals(filter)) {
+                          currentShown.add(it);
+                          labels.add(it.display());
+                      }
+                  }
+                  listView.setAdapter(new ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, labels) {
+                      @Override public View getView(int position, View convertView, android.view.ViewGroup parent) {
+                          TextView row = (TextView) super.getView(position, convertView, parent);
+                          row.setTextColor(Color.WHITE); row.setTextSize(15);
+                          row.setPadding(dp(12), dp(12), dp(12), dp(12));
+                          row.setBackground(shape(0xFF302052, 0x445F4A9B, 14));
+                          return row;
+                      }
+                  });
+                  empty.setVisibility(labels.isEmpty() ? View.VISIBLE : View.GONE);
+                  listView.setVisibility(labels.isEmpty() ? View.GONE : View.VISIBLE);
+              }
+              private void startRabbit() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      String[] perms = Build.VERSION.SDK_INT >= 33
+                          ? new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS}
+                          : new String[]{Manifest.permission.RECORD_AUDIO};
+                      requestPermissions(perms, 1);
+                  } else if (!Settings.canDrawOverlays(this)) {
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                          Uri.parse("package:" + getPackageName())));
+                  } else {
+                      startForegroundService(new Intent(this, RabbitService.class));
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/arnoub/notes/RabbitService.java <<'EOF'
+          package com.arnoub.notes;
+
+          import android.app.*;
+          import android.content.Intent;
+          import android.graphics.PixelFormat;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.speech.*;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
+          import android.view.*;
+          import android.widget.Toast;
+          import java.util.ArrayList;
+          import java.util.Locale;
+
+          public class RabbitService extends Service {
+              private WindowManager wm;
+              private RabbitView rabbit;
+              private SpeechRecognizer recognizer;
+              private TextToSpeech tts;
+              private boolean ttsReady = false;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public void onCreate() {
+                  super.onCreate();
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("rabbit", "Rabbit", NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, new Notification.Builder(this, "rabbit")
+                      .setContentTitle("أرنوب شغال")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .build());
+
+                  tts = new TextToSpeech(this, status -> {
+                      if (status == TextToSpeech.SUCCESS) {
+                          int res = tts.setLanguage(new Locale("ar", "EG"));
+                          if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) tts.setLanguage(new Locale("ar"));
+                          ttsReady = true;
+                          tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                              @Override public void onStart(String id) { handler.post(() -> { if (rabbit != null) rabbit.setState(RabbitView.STATE_SPEAKING); }); }
+                              @Override public void onDone(String id) {
+                                  handler.post(() -> {
+                                      if (rabbit != null) rabbit.setState(RabbitView.STATE_IDLE);
+                                      if ("wake_reply".equals(id)) listen();
+                                  });
+                              }
+                              @Override public void onError(String id) { handler.post(() -> { if (rabbit != null) rabbit.setState(RabbitView.STATE_IDLE); }); }
+                          });
+                      }
+                  });
+
+                  wm = getSystemService(WindowManager.class);
+                  rabbit = new RabbitView(this);
+                  final WindowManager.LayoutParams p = new WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+                  rabbit.setOnTouchListener(new View.OnTouchListener() {
+                      float downX, downY; int startX, startY; boolean moved;
+                      @Override public boolean onTouch(View v, MotionEvent e) {
+                          if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                              downX=e.getRawX(); downY=e.getRawY(); startX=p.x; startY=p.y; moved=false;
+                          } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                              float dx=e.getRawX()-downX, dy=e.getRawY()-downY;
+                              if (Math.abs(dx)>20 || Math.abs(dy)>20) moved=true;
+                              if (moved) { p.x=startX+(int)dx; p.y=startY+(int)dy; wm.updateViewLayout(rabbit,p); }
+                          } else if (e.getAction()==MotionEvent.ACTION_UP && !moved) listen();
+                          return true;
+                      }
+                  });
+                  wm.addView(rabbit, p);
+              }
+              private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
+              private void speak(String text, String id) {
+                  toast(text);
+                  if (ttsReady && tts != null) {
+                      Bundle params = new Bundle();
+                      params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, id);
+                      tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, id);
+                  }
+              }
+              private void handleSpeech(String raw) {
+                  String text = raw.trim();
+                  String normalized = text.replace("أ","ا").replace("إ","ا").replace("آ","ا");
+                  if (normalized.equals("يا ارنوب") || normalized.equals("ارنوب")) {
+                      speak("نعم يا صاحبي، سامعك! أؤمرني", "wake_reply"); return;
+                  }
+                  int count = Notes.parseAndAdd(this, text);
+                  if (count > 1) speak("حاضر، رتبتلك " + count + " حاجات في القائمة", "note_saved");
+                  else if (count == 1) speak("حاضر، حفظتها ورتبتها", "note_saved");
+                  else speak("ما سمعتش حاجة يا صاحبي", "note_saved");
+              }
+              private void listen() {
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) { toast("مفيش خدمة تعرف على الصوت على الموبايل"); return; }
+                  if (recognizer != null) recognizer.destroy();
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                  recognizer.setRecognitionListener(new RecognitionListener() {
+                      public void onReadyForSpeech(Bundle b) { if (rabbit != null) rabbit.setState(RabbitView.STATE_LISTENING); toast("اتكلم يا صاحبي"); }
+                      public void onResults(Bundle b) {
+                          if (rabbit != null) rabbit.setState(RabbitView.STATE_IDLE);
+                          ArrayList<String> r=b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                          if (r!=null && !r.isEmpty()) handleSpeech(r.get(0));
+                      }
+                      public void onError(int code) { if (rabbit != null) rabbit.setState(RabbitView.STATE_IDLE); toast("حصل خطأ رقم " + code); }
+                      public void onBeginningOfSpeech() { }
+                      public void onRmsChanged(float v) { }
+                      public void onBufferReceived(byte[] b) { }
+                      public void onEndOfSpeech() { }
+                      public void onPartialResults(Bundle b) { }
+                      public void onEvent(int t, Bundle b) { }
+                  });
+                  Intent i=new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ar-EG");
+                  recognizer.startListening(i);
+              }
+              @Override public void onDestroy() {
+                  if (recognizer != null) recognizer.destroy();
+                  if (tts != null) { tts.stop(); tts.shutdown(); }
+                  if (rabbit != null && wm != null) wm.removeView(rabbit);
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arnoub-apk
+          path: build/outputs/apk/debug/*.apk
